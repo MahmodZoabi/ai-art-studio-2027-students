@@ -29,9 +29,18 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from PIL import Image
+
+# analyzer_model.py sits next to this file; make it importable however the app starts.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+try:  # torch is needed once a trained model is loaded
+    import torch
+except ImportError:  # pragma: no cover
+    torch = None
 
 
 def find_materials() -> Path:
@@ -65,7 +74,10 @@ class ArtEngine:
         self.checkpoint_dir = Path(__file__).resolve().parent / "checkpoints"
         # Feature A writes saved items here.
         self.gallery_dir = Path(__file__).resolve().parent / "outputs" / "gallery"
-        # TODO(student): load your trained models from self.checkpoint_dir.
+        self.device = self._pick_device()
+        # Part 1: the analyzer the scripts in notebooks/ promoted to analyzer_final.pt.
+        self.analyzer, self.analyzer_ckpt, self.analyzer_tf = None, None, None
+        self._load_analyzer()
 
         # PLACEHOLDER so the sidebar can draw before your experiments exist.
         # Replace it with the baseline you chose by visual inspection, and
@@ -95,10 +107,32 @@ class ArtEngine:
     # REQUIRED — Parts 1 and 2
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _pick_device():
+        if torch is None:
+            return None
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+
+    def _load_analyzer(self) -> None:
+        path = self.checkpoint_dir / "analyzer_final.pt"
+        if torch is None or not path.exists():
+            return
+        from analyzer_model import eval_transform, load_analyzer
+        self.analyzer, self.analyzer_ckpt = load_analyzer(path, self.device)
+        self.analyzer_tf = eval_transform(self.analyzer_ckpt.get("img_size", 224))
+
     def describe_device(self) -> str:
         """One line for the sidebar, for example 'cuda — GPU name (10.0 GiB)'."""
-        # TODO(student): report the device your inference uses.
-        return "not set"
+        if self.device is None:
+            return "torch not installed"
+        if self.device.type == "cuda":
+            props = torch.cuda.get_device_properties(self.device)
+            return f"cuda — {props.name} ({props.total_memory / 2**30:.1f} GiB)"
+        return self.device.type
 
     def model_card(self) -> dict:
         """Sentences for the Models tab.
@@ -110,9 +144,16 @@ class ArtEngine:
                     {"B": "CLIP ViT-B-32 retrieval over 20 paintings"}.
                     At least one entry is required for Part 3.
         """
-        # TODO(student): describe what is actually running.
         pending = "Not implemented yet."
-        return {"subject": pending, "style": pending, "features": {}}
+        subject = pending
+        if self.analyzer_ckpt is not None:
+            ck = self.analyzer_ckpt
+            kind = (f"hierarchical species + {len(ck['classes'])}-breed" if ck.get("num_species")
+                    else f"{len(ck['classes'])}-breed")
+            subject = (f"ResNet-18 {kind} classifier on Oxford-IIIT Pet ({ck['name']}, "
+                       f"last {ck.get('unfreeze_blocks', 0)} block(s) trained, "
+                       f"val acc {ck['best']['val_acc']:.1%}) — checkpoints/analyzer_final.pt")
+        return {"subject": subject, "style": pending, "features": {}}
 
     def analyze_subject(self, image: Image.Image) -> dict:
         """REQUIRED. Part 1. Classify one photo with your saved classifier.
@@ -137,8 +178,36 @@ class ArtEngine:
         The default display is single-label. To show another output form,
         return the optional keys above, or extend _show_subject in app.py.
         """
-        # TODO(student): load your saved analyzer and run it on `image`.
-        raise NotImplementedError("analyze_subject")
+        if self.analyzer is None:
+            raise ValueError("No analyzer checkpoint at student/checkpoints/analyzer_final.pt. "
+                             "Run the Part 1 scripts in notebooks/ first.")
+        from analyzer_model import joint_breed_probs
+        ck = self.analyzer_ckpt
+        classes, soc, species_names = ck["classes"], ck["species_of_class"], ck["species_names"]
+        x = self.analyzer_tf(image.convert("RGB")).unsqueeze(0).to(self.device)
+        with torch.no_grad():
+            out = self.analyzer(x)
+            if "species" in out:
+                probs = joint_breed_probs(out["breed"], out["species"], soc)[0].cpu()
+                p_species = out["species"].softmax(1)[0].cpu()
+            else:
+                probs = out["breed"].softmax(1)[0].cpu()
+                # Flat model: a species' probability is the sum over its breeds.
+                idx = torch.as_tensor(soc)
+                p_species = torch.zeros(len(species_names)).index_add_(0, idx, probs)
+        top = probs.topk(min(5, len(classes)))
+        best = int(top.indices[0])
+        sp = int(p_species.argmax())
+        return {
+            "label": classes[best],
+            "confidence": float(top.values[0]),
+            "detail": f"ResNet-18, {ck['name']} — checkpoints/analyzer_final.pt",
+            "scores": {classes[int(i)]: float(v) for v, i in zip(top.values, top.indices)},
+            "hierarchy": [
+                {"level": "Species", "label": species_names[sp], "confidence": float(p_species[sp])},
+                {"level": "Breed", "label": classes[best], "confidence": float(top.values[0])},
+            ],
+        }
 
     def stylize(
         self,
