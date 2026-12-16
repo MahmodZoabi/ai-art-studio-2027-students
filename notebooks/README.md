@@ -26,3 +26,20 @@ python notebooks/05_hierarchical.py          # extension: species -> breed + har
 ```
 
 Shared code is in `part1_common.py`; the network itself is `student/analyzer_model.py`, which `engine.py` also imports, so the app runs the trained architecture. Every script takes `--wandb online|offline|disabled`. Figures and JSON/Markdown tables for the report land in `outputs/part1/`.
+
+## Part 2 — Generative Engine
+
+Gatys style transfer on frozen VGG-19 (`student/style_transfer.py`, forward hooks) and a classifier-ranked enhancement (`student/style_enhance.py`). Put 6-8 development photos in `materials/content/dev/` and the 20 final photos in `materials/content/final/` (never used before the final run). Then, from the repository root:
+
+```text
+python notebooks/06_style_dev_grid.py --stage weights          # 5 style weights on the dev set -> look at the sheet
+python notebooks/06_style_dev_grid.py --stage variants --sw X  # layers, init, steps around your choice
+python notebooks/06_style_dev_grid.py --freeze --sw X          # writes student/checkpoints/style_policy.json
+python notebooks/07_artist_data.py                             # paintings from AIC + Met APIs, + photo class
+python notebooks/08_artist_classifier.py                       # 10-class ResNet-18 (9 artists + Photograph)
+python notebooks/09_enhancement_dev.py                         # candidates x0.1..x10 scored on the dev set
+python notebooks/09_enhancement_dev.py --freeze --multipliers 0.3 1 3 --delta 0.05
+python notebooks/10_final_eval.py                              # ONCE: 20 photos, baseline vs enhanced
+```
+
+Figures, logs and the visual appendix land in `outputs/part2/`.

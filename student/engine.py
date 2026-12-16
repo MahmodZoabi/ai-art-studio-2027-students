@@ -102,6 +102,17 @@ class ArtEngine:
                 "trials": None,
             },
         }
+        # Part 2: the frozen baseline and enhancement written by notebooks/06 and 09.
+        policy_path = self.checkpoint_dir / "style_policy.json"
+        if policy_path.exists():
+            saved = json.loads(policy_path.read_text())
+            self.style_policy["status"] = saved.get("status", "frozen")
+            self.style_policy["baseline"].update(saved.get("baseline", {}))
+            self.style_policy["enhancement"].update(saved.get("enhancement", {}))
+        self._style_transfer = None   # VGG-19 is loaded on first use
+        self._scorers = None
+        self.artist_by_title = {item["title"]: item["artist"] for item in self.styles}
+        self.artist_by_title.update({item["file"]: item["artist"] for item in self.styles})
 
     # ------------------------------------------------------------------
     # REQUIRED — Parts 1 and 2
@@ -153,7 +164,18 @@ class ArtEngine:
             subject = (f"ResNet-18 {kind} classifier on Oxford-IIIT Pet ({ck['name']}, "
                        f"last {ck.get('unfreeze_blocks', 0)} block(s) trained, "
                        f"val acc {ck['best']['val_acc']:.1%}) — checkpoints/analyzer_final.pt")
-        return {"subject": subject, "style": pending, "features": {}}
+        style = pending
+        b = self.style_policy.get("baseline", {})
+        if b.get("style_weight") is not None:
+            style = (f"Gatys style transfer on frozen VGG-19 (forward hooks), content {b.get('content_layer')}, "
+                     f"style layers {', '.join(b.get('style_layer_weights', {}))}; baseline content weight "
+                     f"{b['content_weight']:g}, style weight {b['style_weight']:g}, {b['steps']} L-BFGS steps at "
+                     f"{b['size']} px, initialised from the photo.")
+            e = self.style_policy.get("enhancement", {})
+            if "multipliers" in e:
+                style += (f" Enhanced: style weight x {e['multipliers']}, outputs ranked by an artist classifier "
+                          f"(ResNet-18) under a content-similarity floor (delta {e['delta']}).")
+        return {"subject": subject, "style": style, "features": {}}
 
     def analyze_subject(self, image: Image.Image) -> dict:
         """REQUIRED. Part 1. Classify one photo with your saved classifier.
@@ -232,8 +254,9 @@ class ArtEngine:
           style_name, content_weight, style_weight, steps, size, seconds
           content_loss, style_loss (floats), optimizer (str)
         """
-        # TODO(student): run one style transfer and return the image.
-        raise NotImplementedError("stylize")
+        res = self._st().run(content_image, style_image,
+                             self._style_config(steps, content_weight, style_weight, size), progress=progress)
+        return self._style_result(res, style_name)
 
     def generate(
         self,
@@ -265,8 +288,71 @@ class ArtEngine:
           fallback_reason: "" when you did not fall back
         Add any extra keys the caption should show (classifier score, trials).
         """
-        # TODO(student): baseline calls stylize once. enhanced runs your method.
-        raise NotImplementedError("generate")
+        base = self.style_policy["baseline"]
+        if base.get("style_weight") is None:
+            raise ValueError("No frozen baseline yet: run notebooks/06_style_dev_grid.py --freeze.")
+        steps = steps or base["steps"]
+        size = size or base["size"]
+        cfg = self._style_config(steps, base["content_weight"], base["style_weight"], size)
+        reason = ""
+        if mode == "enhanced":
+            enh = self.style_policy["enhancement"]
+            artist = self.artist_by_title.get(style_name)
+            scorers = self._get_scorers()
+            if "multipliers" not in enh:
+                reason = "no frozen enhancement"
+            elif scorers is None:
+                reason = "classifier checkpoints missing"
+            elif artist is None:
+                reason = "painting not in the gallery"
+            else:
+                from style_enhance import candidate_multipliers, enhance
+                ms = candidate_multipliers(enh["multipliers"], kwargs.get("trials"))
+                res = enhance(self._st(), scorers, content_image, style_image, artist, cfg, ms,
+                              enh["delta"], progress=progress)
+                out = self._style_result(res, style_name)
+                out.update({"mode": "enhanced", "fallback_reason": "",
+                            "chosen_multiplier": res["chosen_multiplier"], "trials": res["trials"],
+                            "artist_prob": round(res["artist_prob"], 3),
+                            "baseline_artist_prob": round(res["baseline_artist_prob"], 3),
+                            "content_sim": round(res["content_sim"], 3)})
+                return out
+        res = self._st().run(content_image, style_image, cfg, progress=progress)
+        out = self._style_result(res, style_name)
+        out.update({"mode": "baseline_fallback" if reason else "baseline", "fallback_reason": reason})
+        return out
+
+    # ---- Part 2 helpers ------------------------------------------------
+    def _st(self):
+        if self._style_transfer is None:
+            from style_transfer import GatysStyleTransfer
+            self._style_transfer = GatysStyleTransfer(self.device)
+        return self._style_transfer
+
+    def _get_scorers(self):
+        if self._scorers is None:
+            a, b = self.checkpoint_dir / "artist_classifier.pt", self.checkpoint_dir / "analyzer_final.pt"
+            if a.exists() and b.exists():
+                from style_enhance import Scorers
+                self._scorers = Scorers(a, b, self.device)
+        return self._scorers
+
+    def _style_config(self, steps, content_weight, style_weight, size):
+        from style_transfer import DEFAULT_CONTENT_LAYER, DEFAULT_STYLE_LAYERS, StyleConfig
+        base = self.style_policy["baseline"]
+        return StyleConfig(size=int(size), steps=int(steps), content_weight=float(content_weight),
+                           style_weight=float(style_weight),
+                           content_layer=base.get("content_layer") or DEFAULT_CONTENT_LAYER,
+                           style_layer_weights=base.get("style_layer_weights") or dict(DEFAULT_STYLE_LAYERS),
+                           init=base.get("init", "content"), tv_weight=base.get("tv_weight", 0.0))
+
+    @staticmethod
+    def _style_result(res: dict, style_name: str) -> dict:
+        c = res["config"]
+        return {"image": res["image"], "style_name": style_name, "content_weight": c["content_weight"],
+                "style_weight": c["style_weight"], "steps": c["steps"], "size": c["size"],
+                "seconds": round(res["seconds"], 2), "content_loss": res["content_loss"],
+                "style_loss": res["style_loss"], "optimizer": "L-BFGS"}
 
     # ------------------------------------------------------------------
     # PART 3 — implement at least one feature. Additional features are
