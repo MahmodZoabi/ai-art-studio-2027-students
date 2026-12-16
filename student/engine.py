@@ -34,6 +34,9 @@ from pathlib import Path
 
 from PIL import Image
 
+# Below this top-1 probability the Subject tab warns that the photo may be outside the 37 breeds.
+LOW_CONFIDENCE = 0.5
+
 # analyzer_model.py sits next to this file; make it importable however the app starts.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -223,7 +226,10 @@ class ArtEngine:
         return {
             "label": classes[best],
             "confidence": float(top.values[0]),
-            "detail": f"ResNet-18, {ck['name']} — checkpoints/analyzer_final.pt",
+            "detail": (f"ResNet-18, {ck['name']} — checkpoints/analyzer_final.pt"
+                       + (f". Low confidence: the photo may not show one of the {len(classes)} breeds "
+                          f"this model knows (it always answers with one of them)."
+                          if float(top.values[0]) < LOW_CONFIDENCE else "")),
             "scores": {classes[int(i)]: float(v) for v, i in zip(top.values, top.indices)},
             "hierarchy": [
                 {"level": "Species", "label": species_names[sp], "confidence": float(p_species[sp])},
