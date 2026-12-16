@@ -60,7 +60,7 @@ def main():
         m = compute_metrics(pred, meta["species_of_class"], "flat")
         out[split] = {"acc": m["metrics"]["acc"], "macro_f1": m["metrics"]["macro_f1"],
                       "top5_acc": m["metrics"]["top5_acc"], "n": m["metrics"]["n"],
-                      "per_class_f1": dict(zip(classes, f1_score(m["y"], m["yhat"], average=None,
+                      "per_class_f1": dict(zip(classes, f1_score(m["y"], m["yhat"], average=None, zero_division=0,
                                                                 labels=range(len(classes))).tolist()))}
         if split == "test":
             cm = confusion_matrix(m["y"], m["yhat"], labels=range(len(classes)))

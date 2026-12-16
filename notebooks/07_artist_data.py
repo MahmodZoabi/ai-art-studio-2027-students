@@ -5,6 +5,8 @@ Classes: the 9 artists of the app's style gallery + "Photograph".
   (the gallery itself comes from the first one):
     Art Institute of Chicago  https://api.artic.edu   (public-domain works)
     The Metropolitan Museum   https://metmuseum.github.io (public-domain works)
+    Wikidata + Wikimedia Commons: paintings (instance of "painting") whose creator
+    is the artist, with their Commons image (public-domain 2D artworks)
   Sculpture, ceramics, textiles, photographs and similar objects are dropped.
 - "Photograph": 250 photos from our Part 1 TRAINING split (Oxford-IIIT Pet), so
   the classifier can tell when an output still looks like a plain photo.
@@ -54,7 +56,20 @@ ARTISTS = {
     "Odilon Redon": ["redon"],
     "Édouard Jean Vuillard": ["vuillard"],
 }
+# English Wikidata labels of each artist (several spellings are tried)
+WD_LABELS = {
+    "Vincent van Gogh": ["Vincent van Gogh"],
+    "Paul Cezanne": ["Paul Cézanne"],
+    "Georges Seurat": ["Georges Seurat"],
+    "Paul Gauguin": ["Paul Gauguin"],
+    "Henri de Toulouse-Lautrec": ["Henri de Toulouse-Lautrec"],
+    "Paul Signac": ["Paul Signac"],
+    "Henri Edmond Cross": ["Henri-Edmond Cross", "Henri Edmond Cross"],
+    "Odilon Redon": ["Odilon Redon"],
+    "Édouard Jean Vuillard": ["Édouard Vuillard", "Edouard Vuillard"],
+}
 PHOTO = "Photograph"
+STATUS: dict[str, int] = {}
 DROP = ["sculpture", "ceramic", "vessel", "textile", "furniture", "jewel", "photograph", "book",
         "metal", "glass", "costume", "medal", "coin"]
 
@@ -77,13 +92,32 @@ def keep_kind(classification: str) -> bool:
 def get_json(url, params=None, tries=3):
     for k in range(tries):
         try:
-            r = requests.get(url, params=params, headers=HEADERS, timeout=30)
+            r = requests.get(url, params=params, headers=HEADERS, timeout=60)
+            STATUS[url.split("/")[2]] = r.status_code
             if r.status_code == 200:
                 return r.json()
-        except requests.RequestException:
-            pass
+        except requests.RequestException as e:
+            STATUS[url.split("/")[2]] = type(e).__name__
         time.sleep(1.5 * (k + 1))
     return None
+
+
+def wikidata_items(name):
+    out, seen = [], set()
+    for label in WD_LABELS[name]:
+        q = ('SELECT ?item ?image ?title WHERE { ?creator rdfs:label "%s"@en . '
+             '?item wdt:P170 ?creator ; wdt:P31 wd:Q3305213 ; wdt:P18 ?image . '
+             'OPTIONAL { ?item rdfs:label ?title FILTER(LANG(?title) = "en") } }' % label)
+        js = get_json("https://query.wikidata.org/sparql", {"query": q, "format": "json"})
+        for b in (js or {}).get("results", {}).get("bindings", []):
+            qid = b["item"]["value"].rsplit("/", 1)[-1]
+            if qid in seen:
+                continue
+            seen.add(qid)
+            img = b["image"]["value"].replace("http://", "https://")
+            out.append({"source": "wikidata", "object_id": qid, "title": b.get("title", {}).get("value", ""),
+                        "kind": "painting", "url": img + "?width=400"})
+    return out
 
 
 def aic_items(name, aliases, max_pages):
@@ -130,7 +164,10 @@ def download(item, folder: Path):
         return path
     for k in range(3):
         try:
-            r = requests.get(item["url"], headers=HEADERS, timeout=40)
+            r = requests.get(item["url"], headers=HEADERS, timeout=60)
+            if r.status_code == 429:
+                time.sleep(5 * (k + 1))
+                continue
             if r.status_code == 200:
                 im = Image.open(io.BytesIO(r.content)).convert("RGB")
                 w, h = im.size
@@ -158,6 +195,7 @@ def main():
     ap.add_argument("--met-cap", type=int, default=400, help="Met search hits to inspect per artist")
     ap.add_argument("--aic-pages", type=int, default=4)
     ap.add_argument("--photos", type=int, default=250)
+    ap.add_argument("--skip-met", action="store_true", help="skip the Met API if it is blocked")
     ap.add_argument("--hash-threshold", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -168,14 +206,17 @@ def main():
     for name, aliases in ARTISTS.items():
         folder = ART_DIR / norm(name).replace(" ", "_")
         folder.mkdir(parents=True, exist_ok=True)
-        items = aic_items(name, aliases, args.aic_pages) + met_items(name, aliases, args.met_cap)
+        by_src = {"aic": aic_items(name, aliases, args.aic_pages),
+                  "met": met_items(name, aliases, args.met_cap) if not args.skip_met else [],
+                  "wikidata": wikidata_items(name)}
+        items = [it for src in by_src.values() for it in src]
         # gallery paintings first so they are always kept, then a random subset
         items.sort(key=lambda it: not (it["source"] == "aic" and it["object_id"] in gallery_aic))
         gal = [it for it in items if it["source"] == "aic" and it["object_id"] in gallery_aic]
         rest = [it for it in items if it not in gal]
         rng.shuffle(rest)
         items = gal + rest[: max(0, args.max_per_artist - len(gal))]
-        with ThreadPoolExecutor(8) as ex:
+        with ThreadPoolExecutor(6) as ex:
             paths = list(ex.map(lambda it: download(it, folder), items))
         n_ok = 0
         for it, p in zip(items, paths):
@@ -185,8 +226,10 @@ def main():
             rows.append({"path": str(p.relative_to(DATA)).replace("\\", "/"), "class": name,
                          "source": it["source"], "object_id": it["object_id"], "kind": it["kind"],
                          "title": it["title"], "gallery": it["source"] == "aic" and it["object_id"] in gallery_aic})
-        print(f"{name:28s} found {len(items):4d}  downloaded {n_ok:4d}")
+        print(f"{name:28s} aic {len(by_src['aic']):4d}  met {len(by_src['met']):4d}  "
+              f"wikidata {len(by_src['wikidata']):4d}  kept {len(items):4d}  downloaded {n_ok:4d}")
 
+    print("last HTTP status per host:", STATUS)
     pets = pd.read_csv(DATA / "pets_splits.csv")
     pets = pets[pets["split"] == "train"].sample(args.photos, random_state=args.seed)
     for p in pets["path"]:
@@ -228,7 +271,8 @@ def main():
     df.to_csv(DATA / "artists_splits.csv", index=False)
 
     counts = df.groupby(["class", "split"]).size().unstack(fill_value=0).reindex(classes)
-    meta = {"source": "Art Institute of Chicago API + Metropolitan Museum Open Access API (CC0); "
+    meta = {"source": "Art Institute of Chicago API + Metropolitan Museum Open Access API (CC0) + Wikidata/Wikimedia "
+                      "Commons (public-domain paintings); "
                       "Photograph class from the Oxford-IIIT Pet training split",
             "classes": classes, "species_names": ["all"], "species_of_class": [0] * len(classes),
             "counts": {c: {s: int(v) for s, v in row.items()} for c, row in counts.iterrows()},
